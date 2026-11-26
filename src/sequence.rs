@@ -329,3 +329,81 @@ impl ZtrkTrack {
             .ok()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_std_ztrk_view_and_extended_f8_modes() {
+        // Extended 0xF8 event format:
+        //   hdr = 0xF8 | timing_mode, real_opcode, modes (4x 2-bit: 0=0B, 1=1B, 2=3B take last, 3=1B reg->0)
+        #[rustfmt::skip]
+        let raw: &[u8] = &[
+            b'Z', b'T', b'R', b'K',
+            // 1) Extended NoteOn (opcode 0x00), timing 1 (dur8=42), modes: slot0=1(1B note=60), slot1=2(3B -> last=110), slot2=0, slot3=0
+            // modes = 0b00_00_10_01 = 0x09
+            0xF8 | 1, 42, 0x00, 0x09, 60, 0xAA, 0xBB, 110,
+            // 2) Extended Controller (opcode 0x10), timing 3 (dt8=10), modes: slot0=3(reg->0), slot1=1(val=80), slot2=0, slot3=0
+            // modes = 0b00_00_01_11 = 0x07
+            0xF8 | 3, 10, 0x10, 0x07, 0x05, 80,
+            // 3) Extended Jump (opcode 0x30), timing 0, modes: all 4 slots mode 1 (0x55) -> target_offset = 0x04030201
+            0xF8, 0x30, 0x55, 0x01, 0x02, 0x03, 0x04,
+            // 4) Standard Meta EOT
+            0x18, 1, 0,
+        ];
+
+        let view = ZtrkTrackView::parse(raw).unwrap();
+        let mut iter = view.events();
+
+        let e0 = iter.next().unwrap().unwrap();
+        assert_eq!(e0.offset, 0);
+        assert_eq!(e0.duration_ticks, 42);
+        assert_eq!(
+            e0.command,
+            ZtrkCommand::NoteOn {
+                note: 60,
+                velocity: 110
+            }
+        );
+
+        let e1 = iter.next().unwrap().unwrap();
+        assert_eq!(e1.delta_ticks, 10);
+        assert_eq!(
+            e1.command,
+            ZtrkCommand::Controller {
+                controller: 0,
+                value: 80
+            }
+        );
+
+        let e2 = iter.next().unwrap().unwrap();
+        assert_eq!(
+            e2.command,
+            ZtrkCommand::Jump {
+                target_offset: 0x0403_0201
+            }
+        );
+
+        let e3 = iter.next().unwrap().unwrap();
+        assert_eq!(e3.command, ZtrkCommand::Meta { kind: 1, arg: 0 });
+        assert!(iter.next().is_none());
+    }
+
+    #[test]
+    fn no_std_ztrk_rejects_truncated_and_invalid_opcodes() {
+        assert_eq!(ZtrkTrackView::parse(b"ZTR").unwrap_err(), Error::UnexpectedEof("ZTRK magic"));
+        assert_eq!(ZtrkTrackView::parse(b"NOPE").unwrap_err(), Error::InvalidMagic);
+
+        // Truncated 0xF8 mode 2 operand
+        let trunc = ZtrkTrackView::parse(&[b'Z', b'T', b'R', b'K', 0xF8, 0x00, 0x02, 0xAA]).unwrap();
+        assert!(trunc.events().next().unwrap().is_err());
+
+        // Unknown opcode 0x50
+        let bad_op = ZtrkTrackView::parse(&[b'Z', b'T', b'R', b'K', 0x50]).unwrap();
+        assert_eq!(
+            bad_op.events().next().unwrap().unwrap_err(),
+            Error::InvalidHeader("unknown ZTRK opcode")
+        );
+    }
+}

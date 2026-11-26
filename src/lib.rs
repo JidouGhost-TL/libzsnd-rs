@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-#![doc = include_str!("../README.md")]
+#![cfg_attr(feature = "alloc", doc = include_str!("../README.md"))]
+#![cfg_attr(
+    not(feature = "alloc"),
+    doc = "Standalone pure-Rust PlayStation 1 `ZSNDPSX ` / `ZTRK` audio bank and music sequencer.\n\n\
+           Built without the `alloc` feature: exposes zero-copy container views (`ZsndBankView`, \
+           `KeymapView`, `ZtrkTrackView`, `ZtrkEventIter`), header/table entry structs, `detect`, \
+           `Error`/`Result`, and the 10 hardware SPU reverb presets (`ReverbPreset`, `ReverbParams`). \
+           Enable the `alloc` or `std` feature for owned containers (`ZsndBank`, `ZtrkTrack`, `Keymap`) \
+           and `ZsndPlayer`."
+)]
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

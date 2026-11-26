@@ -439,3 +439,400 @@ fn malformed_and_random_inputs_fail_closed() {
         assert!(!detect(&buf));
     }
 }
+
+fn synth_adpcm_oneshot(blocks: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(blocks * 16);
+    for i in 0..blocks {
+        let mut blk = [0u8; 16];
+        blk[1] = if i + 1 == blocks { 0x01 } else { 0x00 }; // END without REPEAT
+        for (j, b) in blk[2..].iter_mut().enumerate() {
+            *b = if j % 2 == 0 { 0x74 } else { 0x9B };
+        }
+        out.extend_from_slice(&blk);
+    }
+    out
+}
+
+#[test]
+fn render_buffer_validation_and_format_parity() {
+    let mut b = BankBuilder::new();
+    let w0 = b.add_waveform(synth_adpcm_loop(4));
+    let s0 = b.add_sample(w0, 0x1000);
+    let i0 = b.add_instrument(s0, 0x1000, 127, 0, 0, 0, 127, 8, 15, false);
+    b.add_track(127, 0, i0, 0xFF, vec![0x01, 200, 60, 127, 0x18 | 3, 200, 1, 0]);
+    let bank = ZsndBank::parse(&b.build()).unwrap();
+
+    let cfg = RenderConfig {
+        tail_seconds: 0.05,
+        max_seconds: 1.0,
+        ..RenderConfig::default()
+    };
+    let mut p1 = ZsndPlayer::new(bank.clone(), cfg).unwrap();
+    let mut p2 = ZsndPlayer::new(bank.clone(), cfg).unwrap();
+    let mut p3 = ZsndPlayer::new(bank.clone(), cfg).unwrap();
+    let mut p4 = ZsndPlayer::new(bank, cfg).unwrap();
+
+    // Validation errors on odd / mismatched buffers.
+    let mut odd_i16 = [0i16; 3];
+    assert!(matches!(
+        p1.render_samples(&mut odd_i16),
+        Err(Error::InvalidArgument(_))
+    ));
+    let mut l_short = [0.0f32; 4];
+    let mut r_long = [0.0f32; 5];
+    assert!(matches!(
+        p1.render_f32_planar(&mut l_short, &mut r_long),
+        Err(Error::InvalidArgument(_))
+    ));
+    let mut odd_f32 = [0.0f32; 5];
+    assert!(matches!(
+        p1.render_f32_interleaved(&mut odd_f32),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    // All four render paths must agree frame-for-frame.
+    let mut s_i16 = [0i16; 1024];
+    let mut s_frames = [libspu2::StereoI16::default(); 512];
+    let mut l_f32 = [0.0f32; 512];
+    let mut r_f32 = [0.0f32; 512];
+    let mut i_f32 = [0.0f32; 1024];
+
+    assert_eq!(p1.render_samples(&mut s_i16).unwrap(), 512);
+    assert_eq!(p2.render_frames(&mut s_frames).unwrap(), 512);
+    assert_eq!(p3.render_f32_planar(&mut l_f32, &mut r_f32).unwrap(), 512);
+    assert_eq!(p4.render_f32_interleaved(&mut i_f32).unwrap(), 512);
+
+    for i in 0..512 {
+        assert_eq!(s_i16[i * 2], s_frames[i].left);
+        assert_eq!(s_i16[i * 2 + 1], s_frames[i].right);
+        assert_eq!(l_f32[i], i_f32[i * 2]);
+        assert_eq!(r_f32[i], i_f32[i * 2 + 1]);
+    }
+}
+
+#[test]
+fn manual_fade_out_sequence_volume_and_solo_mute_interaction() {
+    let mut b = BankBuilder::new();
+    let w0 = b.add_waveform(synth_adpcm_loop(8));
+    let s0 = b.add_sample(w0, 0x1000);
+    let i0 = b.add_instrument(s0, 0x1000, 127, 0, 0, 0, 127, 8, 15, false);
+
+    // Track 0 and Track 1 looping notes.
+    let mut t0 = vec![0x01, 200, 60, 127, 0x30 | 3, 200];
+    t0.extend_from_slice(&0u32.to_le_bytes());
+    let mut t1 = vec![0x01, 200, 67, 127, 0x30 | 3, 200];
+    t1.extend_from_slice(&0u32.to_le_bytes());
+    b.add_track(127, 0, i0, 0xFF, t0);
+    b.add_track(127, 0, i0, 0xFF, t1);
+
+    let bank = ZsndBank::parse(&b.build()).unwrap();
+    let cfg = RenderConfig {
+        target_loops: 10,
+        fade_seconds: 0.2,
+        tail_seconds: 0.05,
+        max_seconds: 5.0,
+        ..RenderConfig::default()
+    };
+    let mut player = ZsndPlayer::new(bank, cfg).unwrap();
+    assert_eq!(player.sequence_volume(), 127);
+    assert!(!player.is_fading());
+    assert!(!player.reverb_active());
+
+    // Solo track 0 -> track 1 muted, track 0 unmuted.
+    player.set_track_solo(0, true);
+    assert_eq!(player.solo_mask(), 1);
+    assert!(!player.track_snapshot(0).unwrap().muted);
+    assert!(player.track_snapshot(1).unwrap().muted);
+    // Muting track 0 while soloed mutes both.
+    player.set_track_muted(0, true);
+    assert_eq!(player.mute_mask(), 1);
+    assert!(player.track_snapshot(0).unwrap().muted);
+    assert!(player.track_snapshot(1).unwrap().muted);
+    // Clear solo & mute.
+    player.set_track_solo(0, false);
+    player.set_track_muted(0, false);
+    assert_eq!(player.solo_mask(), 0);
+    assert_eq!(player.mute_mask(), 0);
+
+    // Manual fade-out ramps sequence_volume down to 0 and finishes cleanly.
+    let mut buf = [0i16; 2048];
+    player.render_samples(&mut buf).unwrap();
+    player.start_fade_out();
+    assert!(player.is_fading());
+    let mut mid_vol = 127u8;
+    for _ in 0..4 {
+        player.render_samples(&mut buf).unwrap();
+        mid_vol = mid_vol.min(player.sequence_volume());
+    }
+    assert!(mid_vol < 127);
+    let res = player.render_all().unwrap();
+    assert!(res.faded_out);
+    assert_eq!(player.sequence_volume(), 0);
+    assert!(player.is_finished());
+}
+
+#[test]
+fn reverb_ram_overlap_guard_and_wet_output_and_flags() {
+    // 1) Huge waveform approaching PS1_RAM_SIZE must disable reverb cleanly.
+    let mut big = BankBuilder::new();
+    let w_big = big.add_waveform(synth_adpcm_loop(31_000)); // ~496 KiB
+    let s_big = big.add_sample(w_big, 0x1000);
+    let i_big = big.add_instrument(s_big, 0x1000, 127, 0, 0, 0, 127, 8, 15, false);
+    big.add_track(127, 0, i_big, 0xFF, vec![0x01, 50, 60, 127, 0x18 | 3, 50, 1, 0]);
+    let big_bank = ZsndBank::parse(&big.build()).unwrap();
+    let cfg_hall = RenderConfig {
+        reverb_preset: ReverbPreset::Hall,
+        tail_seconds: 0.05,
+        max_seconds: 1.0,
+        ..RenderConfig::default()
+    };
+    let big_player = ZsndPlayer::new(big_bank, cfg_hall).unwrap();
+    assert!(!big_player.reverb_active());
+
+    // 2) Small bank with Hall reverb vs Off produces audible wet difference;
+    //    reverb_flags=1 suppresses reverb send.
+    let make_bank = |reverb_disabled: bool| {
+        let mut b = BankBuilder::new();
+        let w0 = b.add_waveform(synth_adpcm_loop(4));
+        let s0 = b.add_sample(w0, 0x1000);
+        let i0 = b.add_instrument(s0, 0x1000, 127, 0, 0, 0, 127, 8, 15, reverb_disabled);
+        b.add_track(127, 0, i0, 0xFF, vec![0x01, 100, 60, 127, 0x18 | 3, 100, 1, 0]);
+        ZsndBank::parse(&b.build()).unwrap()
+    };
+
+    let cfg_off = RenderConfig {
+        reverb_preset: ReverbPreset::Off,
+        tail_seconds: 0.25,
+        max_seconds: 1.0,
+        ..RenderConfig::default()
+    };
+    let cfg_wet = RenderConfig {
+        reverb_preset: ReverbPreset::Hall,
+        reverb_depth: 0x3FFF,
+        tail_seconds: 0.25,
+        max_seconds: 1.0,
+        ..RenderConfig::default()
+    };
+
+    let dry = ZsndPlayer::new(make_bank(false), cfg_off)
+        .unwrap()
+        .render_all()
+        .unwrap();
+    let mut wet_p = ZsndPlayer::new(make_bank(false), cfg_wet).unwrap();
+    assert!(wet_p.reverb_active());
+    let wet = wet_p.render_all().unwrap();
+    let suppressed = ZsndPlayer::new(make_bank(true), cfg_wet)
+        .unwrap()
+        .render_all()
+        .unwrap();
+
+    assert_ne!(dry.samples, wet.samples);
+    assert_eq!(dry.samples, suppressed.samples);
+}
+
+#[test]
+fn jump_forward_target_loops_zero_staggered_multi_track_and_dos_guard() {
+    // 1) Forward jump to ev_idx + 1 must NOT count as a loop;
+    //    target_loops == 0 on looping track enters Tail without fading;
+    //    staggered 2-track loop counts once per musical loop (not twice).
+    let mut b = BankBuilder::new();
+    let w0 = b.add_waveform(synth_adpcm_loop(4));
+    let s0 = b.add_sample(w0, 0x1000);
+    let i0 = b.add_instrument(s0, 0x1000, 127, 0, 0, 0, 127, 8, 15, false);
+
+    // Track 0: Jump forward to offset 5 (next event), NoteOn(dur=50), Jump(0) at dt=100ms.
+    let mut t0 = Vec::new();
+    t0.push(0x30); // offset 0, len 5 -> jumps to offset 5 (ev_idx + 1)
+    t0.extend_from_slice(&5u32.to_le_bytes());
+    t0.extend_from_slice(&[0x01, 50, 60, 127]); // offset 5
+    t0.extend_from_slice(&[0x30 | 3, 100]); // dt=100ms, Jump(0)
+    t0.extend_from_slice(&0u32.to_le_bytes());
+
+    // Track 1: NoteOn(dur=50), Jump(0) at dt=140ms (staggered 40ms behind Track 0).
+    let mut t1 = Vec::new();
+    t1.extend_from_slice(&[0x01, 50, 67, 127]);
+    t1.extend_from_slice(&[0x30 | 3, 140]);
+    t1.extend_from_slice(&0u32.to_le_bytes());
+
+    b.add_track(127, 0, i0, 0xFF, t0);
+    b.add_track(127, 0, i0, 0xFF, t1);
+    let bank = ZsndBank::parse(&b.build()).unwrap();
+
+    // target_loops = 0 -> play once, enter Tail without fade.
+    let res0 = ZsndPlayer::new(
+        bank.clone(),
+        RenderConfig {
+            target_loops: 0,
+            fade_seconds: 0.2,
+            tail_seconds: 0.05,
+            max_seconds: 2.0,
+            ..RenderConfig::default()
+        },
+    )
+    .unwrap()
+    .render_all()
+    .unwrap();
+    assert_eq!(res0.loops_completed, 1);
+    assert!(!res0.faded_out);
+
+    // target_loops = 2 -> both tracks must loop twice (staggered tracks don't double-count).
+    let res2 = ZsndPlayer::new(
+        bank,
+        RenderConfig {
+            target_loops: 2,
+            fade_seconds: 0.05,
+            tail_seconds: 0.02,
+            max_seconds: 2.0,
+            ..RenderConfig::default()
+        },
+    )
+    .unwrap()
+    .render_all()
+    .unwrap();
+    assert_eq!(res2.loops_completed, 2);
+    assert!(res2.faded_out);
+    // 2 loops of 140ms = 280ms + 50ms fade + 20ms tail = ~350ms (> 250ms, proving no double-count).
+    assert!(res2.frames_rendered > 44_100 / 4);
+
+    // 2) loop_on_eot: true loops on Meta EOT.
+    let mut b_eot = BankBuilder::new();
+    let w1 = b_eot.add_waveform(synth_adpcm_loop(4));
+    let s1 = b_eot.add_sample(w1, 0x1000);
+    let i1 = b_eot.add_instrument(s1, 0x1000, 127, 0, 0, 0, 127, 8, 15, false);
+    b_eot.add_track(127, 0, i1, 0xFF, vec![0x01, 50, 60, 127, 0x18 | 3, 60, 1, 0]);
+    let res_eot = ZsndPlayer::new(
+        ZsndBank::parse(&b_eot.build()).unwrap(),
+        RenderConfig {
+            target_loops: 2,
+            fade_seconds: 0.05,
+            tail_seconds: 0.02,
+            max_seconds: 2.0,
+            loop_on_eot: true,
+            ..RenderConfig::default()
+        },
+    )
+    .unwrap()
+    .render_all()
+    .unwrap();
+    assert_eq!(res_eot.loops_completed, 2);
+    assert!(res_eot.faded_out);
+
+    // 3) Zero-delay self-jump and 2-event zero-delay cycle must halt immediately (no DoS).
+    let mut b_dos = BankBuilder::new();
+    let w2 = b_dos.add_waveform(synth_adpcm_loop(2));
+    let s2 = b_dos.add_sample(w2, 0x1000);
+    let i2 = b_dos.add_instrument(s2, 0x1000, 127, 0, 0, 0, 127, 8, 15, false);
+    // Track 0: 0-delay self-jump (offset 0 -> 0).
+    let mut self_jump = vec![0x30];
+    self_jump.extend_from_slice(&0u32.to_le_bytes());
+    // Track 1: 2-event 0-delay cycle (Nop @ 0, Jump(0) @ 1).
+    let mut cycle_jump = vec![0x20, 0x30];
+    cycle_jump.extend_from_slice(&0u32.to_le_bytes());
+    b_dos.add_track(127, 0, i2, 0xFF, self_jump);
+    b_dos.add_track(127, 0, i2, 0xFF, cycle_jump);
+    let res_dos = ZsndPlayer::new(
+        ZsndBank::parse(&b_dos.build()).unwrap(),
+        RenderConfig {
+            target_loops: 2,
+            fade_seconds: 0.1,
+            tail_seconds: 0.02,
+            max_seconds: 5.0,
+            ..RenderConfig::default()
+        },
+    )
+    .unwrap()
+    .render_all()
+    .unwrap();
+    assert!(res_dos.reached_end);
+    assert_eq!(res_dos.loops_completed, 0);
+    assert!(res_dos.frames_rendered < 44_100);
+}
+
+#[test]
+fn non_native_sample_rates_and_config_validation() {
+    let mut b = BankBuilder::new();
+    let w0 = b.add_waveform(synth_adpcm_loop(4));
+    let s0 = b.add_sample(w0, 0x1000);
+    let i0 = b.add_instrument(s0, 0x1000, 127, 0, 0, 0, 127, 8, 15, false);
+    b.add_track(127, 0, i0, 0xFF, vec![0x01, 100, 60, 127, 0x18 | 3, 100, 1, 0]);
+    let bank = ZsndBank::parse(&b.build()).unwrap();
+
+    // Config validation errors.
+    for bad_cfg in [
+        RenderConfig { sample_rate: 0, ..RenderConfig::default() },
+        RenderConfig { fade_seconds: -1.0, ..RenderConfig::default() },
+        RenderConfig { fade_seconds: f64::NAN, ..RenderConfig::default() },
+        RenderConfig { tail_seconds: -0.1, ..RenderConfig::default() },
+        RenderConfig { tail_seconds: f64::INFINITY, ..RenderConfig::default() },
+        RenderConfig { max_seconds: 0.0, ..RenderConfig::default() },
+        RenderConfig { max_seconds: f64::NAN, ..RenderConfig::default() },
+    ] {
+        assert!(matches!(
+            ZsndPlayer::new(bank.clone(), bad_cfg),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    // Mismatched track_entries / tracks lengths rejected.
+    let mut bad_bank = bank.clone();
+    bad_bank.tracks.clear();
+    assert!(matches!(
+        ZsndPlayer::new(bad_bank, RenderConfig::default()),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    // 48 kHz, 22.05 kHz, and low sample rate (30 Hz < 60 Hz tick rate).
+    for sr in [48_000u32, 22_050, 30] {
+        let res = ZsndPlayer::new(
+            bank.clone(),
+            RenderConfig {
+                sample_rate: sr,
+                tail_seconds: 0.05,
+                max_seconds: 1.0,
+                ..RenderConfig::default()
+            },
+        )
+        .unwrap()
+        .render_all()
+        .unwrap();
+        assert!(res.reached_end);
+        assert!(res.frames_rendered > 0);
+    }
+}
+
+#[test]
+fn voice_stealing_oneshot_reclaim_and_pitch_saturation() {
+    // Pitch saturation: large base_pitch * pitch_scale saturates to u16::MAX instead of wrapping.
+    assert_eq!(compute_pitch(0x4000, 0x8000, 0), u16::MAX);
+    assert_eq!(compute_pitch(0x4000, 0x4000, 3600), u16::MAX);
+
+    // >24 simultaneous notes in a single tick + short one-shot sample reclamation.
+    let mut b = BankBuilder::new();
+    let w_one = b.add_waveform(synth_adpcm_oneshot(2)); // 56 samples (~1.2ms) one-shot
+    let s_one = b.add_sample(w_one, 0x1000);
+    let i_one = b.add_instrument(s_one, 0x1000, 127, 0, 0, 0, 127, 8, 15, false);
+
+    // Fire 28 simultaneous notes at dt=0 (exceeds 24 PS1 SPU voices), then another note at dt=100ms.
+    let mut events = Vec::new();
+    for n in 0..28u8 {
+        events.extend_from_slice(&[0x01, 200, 48 + n, 100]);
+    }
+    events.extend_from_slice(&[0x04, 100, 80, 60, 127]);
+    events.extend_from_slice(&[0x18 | 3, 100, 1, 0]);
+    b.add_track(127, 0, i_one, 0xFF, events);
+
+    let bank = ZsndBank::parse(&b.build()).unwrap();
+    let res = ZsndPlayer::new(
+        bank,
+        RenderConfig {
+            tail_seconds: 0.05,
+            max_seconds: 1.0,
+            ..RenderConfig::default()
+        },
+    )
+    .unwrap()
+    .render_all()
+    .unwrap();
+    assert!(res.reached_end);
+    assert!(res.samples.iter().any(|&s| s != 0));
+}

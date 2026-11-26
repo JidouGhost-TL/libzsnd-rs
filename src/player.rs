@@ -2,7 +2,6 @@
 
 //! `ZSNDPSX ` / `ZTRK` sequencer playback engine driving `libspu2::Device::new_ps1()`.
 
-use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -58,10 +57,13 @@ pub const CENT_LUT: [u16; 100] = [
 
 /// Computes the PS1 SPU `VP_PITCH` register value from sample `base_pitch`, instrument
 /// `pitch_scale` (4.12 fixed point), and a signed pitch offset in `cents` (`100` = 1 semitone).
+///
+/// Intermediate products saturate at `u16::MAX` rather than wrapping.
 #[inline]
 #[must_use]
 pub fn compute_pitch(base_pitch: u16, pitch_scale: u16, cents: i16) -> u16 {
-    let mut pitch = ((u32::from(base_pitch) * u32::from(pitch_scale)) >> 12) as u16;
+    let mut pitch =
+        ((u32::from(base_pitch) * u32::from(pitch_scale)) >> 12).min(u32::from(u16::MAX));
     if cents != 0 {
         let mut semis = i32::from(cents) / 100;
         let mut rem = i32::from(cents) % 100;
@@ -70,12 +72,12 @@ pub fn compute_pitch(base_pitch: u16, pitch_scale: u16, cents: i16) -> u16 {
             semis -= 1;
         }
         let clamped = semis.clamp(-36, 36);
-        let semi_mul = u32::from(SEMITONE_LUT[(clamped + 36) as usize]);
-        let cent_mul = u32::from(CENT_LUT[rem as usize]);
-        let p1 = ((u32::from(pitch) * semi_mul) >> 12) & 0xFFFF;
-        pitch = ((p1 * cent_mul) >> 12) as u16;
+        let semi_mul = u64::from(SEMITONE_LUT[(clamped + 36) as usize]);
+        let cent_mul = u64::from(CENT_LUT[rem as usize]);
+        let p1 = ((u64::from(pitch) * semi_mul) >> 12).min(u64::from(u16::MAX));
+        pitch = ((p1 * cent_mul) >> 12).min(u64::from(u16::MAX)) as u32;
     }
-    pitch
+    pitch as u16
 }
 
 /// Computes stereo PS1 SPU `(VOLL, VOLR)` registers matching the `ZSNDPSX ` linear pan law.
@@ -89,17 +91,17 @@ fn compute_stereo_vol(
     track_pan: i8,
     seq_vol_fp16: u32,
 ) -> (u16, u16) {
-    let v1 = ((u32::from(note_vel) * u32::from(track_vol)) >> 7) & 0xFF;
-    let v2 = ((v1 * u32::from(track_expr)) >> 7) & 0xFF;
-    let v3 = ((v2 * u32::from(inst_vol)) >> 7) & 0xFF;
+    let v1 = (u32::from(note_vel.min(127)) * u32::from(track_vol.min(127))) >> 7;
+    let v2 = (v1 * u32::from(track_expr.min(127))) >> 7;
+    let v3 = (v2 * u32::from(inst_vol.min(127))) >> 7;
     let seq_vol = (seq_vol_fp16 >> 16).min(127);
     let vol = (v3 * seq_vol) / 127;
 
     let pan = (i32::from(inst_pan) + i32::from(track_pan)).clamp(-127, 127);
     let (left, right) = if pan < 0 {
-        (vol, ((vol * (pan + 127) as u32) >> 7) & 0xFF)
+        (vol, (vol * (pan + 127) as u32) >> 7)
     } else if pan > 0 {
-        (((vol * (127 - pan) as u32) >> 7) & 0xFF, vol)
+        ((vol * (127 - pan) as u32) >> 7, vol)
     } else {
         (vol, vol)
     };
@@ -212,6 +214,7 @@ struct TrackRuntime {
     keymap: Option<u8>,
     last_note: Option<u8>,
     last_pitch: u16,
+    loop_count: u32,
     finished: bool,
 }
 
@@ -221,6 +224,7 @@ struct ActiveVoice {
     instrument: InstrumentEntry,
     velocity: u8,
     remaining_frames: u32,
+    trigger_frame: u64,
     released: bool,
 }
 
@@ -280,6 +284,11 @@ impl ZsndPlayer {
     /// Creates a new [`ZsndPlayer`], uploads `bank`'s waveforms to a fresh [`Device::new_ps1`],
     /// programs the configured PS1 SPU reverb preset, and initializes all `ZTRK` tracks.
     pub fn new(bank: ZsndBank, config: RenderConfig) -> Result<Self> {
+        if bank.track_entries.len() != bank.tracks.len() {
+            return Err(Error::InvalidArgument(
+                "bank track_entries and tracks length mismatch",
+            ));
+        }
         if config.sample_rate == 0 {
             return Err(Error::InvalidArgument("sample_rate must be non-zero"));
         }
@@ -347,14 +356,14 @@ impl ZsndPlayer {
     }
 
     /// Resets playback state, tracks, and the underlying PS1 SPU device back to
-    /// the start of the bank for bit-identical replay.
+    /// the start of the bank for bit-identical replay without reallocating SPU RAM.
     pub fn reset(&mut self) -> Result<()> {
-        let mut device = Device::new_ps1();
+        self.device.reset();
         if self.config.sample_rate != PS1_SAMPLE_RATE {
-            device.set_output_sample_rate(self.config.sample_rate)?;
+            self.device
+                .set_output_sample_rate(self.config.sample_rate)?;
         }
-        self.upload = self.bank.upload_to_spu(&mut device)?;
-        self.device = device;
+        self.upload = self.bank.upload_to_spu(&mut self.device)?;
 
         self.voices = [None; VOICES_PER_CORE];
         self.voice_cursor = 0;
@@ -396,6 +405,7 @@ impl ZsndPlayer {
                     keymap: (entry.keymap_index != 0xFF).then_some(entry.keymap_index),
                     last_note: None,
                     last_pitch: 0x1000,
+                    loop_count: 0,
                     finished: track.events.is_empty(),
                 }
             })
@@ -456,21 +466,21 @@ impl ZsndPlayer {
     /// Returns a read-only reference to the underlying [`libspu2::Device`].
     #[inline]
     #[must_use]
-    pub fn device(&self) -> &Device {
+    pub const fn device(&self) -> &Device {
         &self.device
     }
 
     /// Returns a read-only reference to the loaded [`ZsndBank`].
     #[inline]
     #[must_use]
-    pub fn bank(&self) -> &ZsndBank {
+    pub const fn bank(&self) -> &ZsndBank {
         &self.bank
     }
 
     /// Returns the active [`RenderConfig`].
     #[inline]
     #[must_use]
-    pub fn config(&self) -> RenderConfig {
+    pub const fn config(&self) -> RenderConfig {
         self.config
     }
 
@@ -481,18 +491,25 @@ impl ZsndPlayer {
         self.tracks.len()
     }
 
+    /// Returns `true` if PS1 SPU hardware reverb is currently active.
+    #[inline]
+    #[must_use]
+    pub const fn reverb_active(&self) -> bool {
+        self.reverb_active
+    }
+
     /// Returns `true` once playback (including fade-out and tail) has finished.
     #[inline]
     #[must_use]
-    pub fn is_finished(&self) -> bool {
-        self.phase == PlayPhase::Finished
+    pub const fn is_finished(&self) -> bool {
+        matches!(self.phase, PlayPhase::Finished)
     }
 
     /// Returns `true` while the player is actively ramping down during fade-out.
     #[inline]
     #[must_use]
-    pub fn is_fading(&self) -> bool {
-        self.phase == PlayPhase::Fading
+    pub const fn is_fading(&self) -> bool {
+        matches!(self.phase, PlayPhase::Fading)
     }
 
     /// Returns the elapsed playback time in seconds (`frames_rendered / sample_rate`).
@@ -505,15 +522,35 @@ impl ZsndPlayer {
     /// Returns the number of completed sequence loops observed so far.
     #[inline]
     #[must_use]
-    pub fn loops_completed(&self) -> u32 {
+    pub const fn loops_completed(&self) -> u32 {
         self.loops_completed
     }
 
     /// Returns the cumulative number of stereo frames rendered so far.
     #[inline]
     #[must_use]
-    pub fn frames_rendered(&self) -> u64 {
+    pub const fn frames_rendered(&self) -> u64 {
         self.frames_rendered
+    }
+
+    /// Returns the current per-sequence volume scalar in `0..=127`.
+    #[inline]
+    #[must_use]
+    pub const fn sequence_volume(&self) -> u8 {
+        let v = self.sequence_volume_fp16 >> 16;
+        if v > 127 {
+            127
+        } else {
+            v as u8
+        }
+    }
+
+    /// Manually triggers a per-sequence voice-volume linear 60 Hz fade-out over
+    /// [`RenderConfig::fade_seconds`].
+    pub fn start_fade_out(&mut self) {
+        if self.phase == PlayPhase::Playing {
+            self.begin_fade();
+        }
     }
 
     /// Mutes or unmutes a single track (`0..64`).
@@ -530,12 +567,24 @@ impl ZsndPlayer {
         self.refresh_track_voices(track);
     }
 
+    /// Solos or unsolos a single track (`0..64`).
+    pub fn set_track_solo(&mut self, track: usize, solo: bool) {
+        if track >= 64 {
+            return;
+        }
+        let bit = 1u64 << track;
+        if solo {
+            self.solo_mask |= bit;
+        } else {
+            self.solo_mask &= !bit;
+        }
+        self.refresh_all_voices();
+    }
+
     /// Replaces the track mute bitmask (bit `i` = track `i` muted).
     pub fn set_mute_mask(&mut self, mask: u64) {
         self.mute_mask = mask;
-        for t in 0..self.tracks.len().min(64) {
-            self.refresh_track_voices(t);
-        }
+        self.refresh_all_voices();
     }
 
     /// Returns the current track mute bitmask.
@@ -548,9 +597,7 @@ impl ZsndPlayer {
     /// Sets the track solo bitmask (`0` disables solo; non-zero mutes all tracks not in `mask`).
     pub fn set_solo_mask(&mut self, mask: u64) {
         self.solo_mask = mask;
-        for t in 0..self.tracks.len().min(64) {
-            self.refresh_track_voices(t);
-        }
+        self.refresh_all_voices();
     }
 
     /// Returns the current track solo bitmask.
@@ -563,7 +610,7 @@ impl ZsndPlayer {
     #[inline]
     const fn is_track_effectively_muted(&self, track: usize) -> bool {
         if track >= 64 {
-            return false;
+            return self.solo_mask != 0;
         }
         let bit = 1u64 << track;
         if (self.mute_mask & bit) != 0 {
@@ -596,105 +643,118 @@ impl ZsndPlayer {
         })
     }
 
-    /// Renders up to `out.len()` stereo frames into `out`, returning the number of
-    /// stereo frames actually produced (which may be less than `out.len()` once finished).
-    pub fn render_samples(&mut self, out: &mut [StereoI16]) -> Result<usize> {
-        let mut written = 0usize;
-        while written < out.len() && self.phase != PlayPhase::Finished {
-            if self.frames_rendered >= self.max_frames {
-                self.phase = PlayPhase::Finished;
+    /// Renders interleaved stereo `i16` PCM (`[L0, R0, L1, R1, ...]`) into `out` with zero
+    /// heap allocation, returning the number of stereo frames rendered (up to `out.len() / 2`).
+    ///
+    /// Returns [`Error::InvalidArgument`] if `out.len()` is odd.
+    pub fn render_samples(&mut self, out: &mut [i16]) -> Result<usize> {
+        if out.len() % 2 != 0 {
+            return Err(Error::InvalidArgument(
+                "interleaved stereo buffer length must be even",
+            ));
+        }
+        let total_frames = out.len() / 2;
+        let mut rendered = 0usize;
+        while rendered < total_frames && self.phase != PlayPhase::Finished {
+            let chunk = self.advance_until_renderable(total_frames - rendered)?;
+            if chunk == 0 {
                 break;
             }
-            if self.sample_accum_num < self.samples_per_tick_den {
-                self.tick_60hz()?;
-                self.sample_accum_num += self.samples_per_tick_num;
-                if self.phase == PlayPhase::Finished {
-                    break;
-                }
-            }
-
-            let frames_until_tick =
-                (self.sample_accum_num / self.samples_per_tick_den).max(1) as usize;
-            let remaining_max = (self.max_frames - self.frames_rendered) as usize;
-            let mut chunk = (out.len() - written)
-                .min(frames_until_tick)
-                .min(remaining_max);
-            if self.phase == PlayPhase::Tail {
-                chunk = chunk.min(self.tail_frames_remaining as usize);
-                if chunk == 0 {
-                    self.phase = PlayPhase::Finished;
-                    break;
-                }
-            }
-
-            let mut remaining_chunk = chunk;
-            let mut tmp = [0i16; 1024];
-            while remaining_chunk > 0 {
-                let sub = remaining_chunk.min(tmp.len() / 2);
-                self.device.render_native(&mut tmp[..sub * 2]);
-                for i in 0..sub {
-                    out[written + i] = StereoI16 {
-                        left: tmp[i * 2],
-                        right: tmp[i * 2 + 1],
-                    };
-                }
-                written += sub;
-                remaining_chunk -= sub;
-            }
-            self.frames_rendered += chunk as u64;
-            self.sample_accum_num = self
-                .sample_accum_num
-                .saturating_sub((chunk as u64) * self.samples_per_tick_den);
-            if self.phase == PlayPhase::Tail {
-                self.tail_frames_remaining = self.tail_frames_remaining.saturating_sub(chunk as u64);
-                if self.tail_frames_remaining == 0 {
-                    self.phase = PlayPhase::Finished;
-                }
-            }
-        }
-        Ok(written)
-    }
-
-    /// Renders stereo audio into separate left and right `f32` buffers normalized to `[-1.0, 1.0]`.
-    pub fn render_f32_planar(&mut self, left: &mut [f32], right: &mut [f32]) -> Result<usize> {
-        let frames = left.len().min(right.len());
-        let mut scratch = vec![StereoI16::default(); frames];
-        let rendered = self.render_samples(&mut scratch)?;
-        const SCALE: f32 = 1.0 / 32768.0;
-        for i in 0..rendered {
-            left[i] = f32::from(scratch[i].left) * SCALE;
-            right[i] = f32::from(scratch[i].right) * SCALE;
+            let start = rendered * 2;
+            let end = (rendered + chunk) * 2;
+            self.device.render_native(&mut out[start..end]);
+            rendered += chunk;
+            self.commit_rendered_frames(chunk);
         }
         Ok(rendered)
     }
 
-    /// Renders stereo audio into an interleaved `f32` buffer (`[L0, R0, L1, R1, ...]`).
+    /// Renders up to `out.len()` stereo frames into `out` with zero heap allocation,
+    /// returning the number of stereo frames actually produced.
+    pub fn render_frames(&mut self, out: &mut [StereoI16]) -> Result<usize> {
+        let total_frames = out.len();
+        let mut rendered = 0usize;
+        while rendered < total_frames && self.phase != PlayPhase::Finished {
+            let chunk = self.advance_until_renderable(total_frames - rendered)?;
+            if chunk == 0 {
+                break;
+            }
+            let end = rendered + chunk;
+            self.device.render_stereo(&mut out[rendered..end]);
+            rendered += chunk;
+            self.commit_rendered_frames(chunk);
+        }
+        Ok(rendered)
+    }
+
+    /// Renders stereo audio into separate left and right `f32` buffers normalized to `[-1.0, 1.0]`
+    /// with zero heap allocation, returning the number of stereo frames rendered.
+    ///
+    /// Returns [`Error::InvalidArgument`] if `left.len() != right.len()`.
+    pub fn render_f32_planar(&mut self, left: &mut [f32], right: &mut [f32]) -> Result<usize> {
+        if left.len() != right.len() {
+            return Err(Error::InvalidArgument(
+                "planar left and right buffers must have equal length",
+            ));
+        }
+        let total_frames = left.len();
+        let mut rendered = 0usize;
+        while rendered < total_frames && self.phase != PlayPhase::Finished {
+            let chunk = self.advance_until_renderable(total_frames - rendered)?;
+            if chunk == 0 {
+                break;
+            }
+            let end = rendered + chunk;
+            self.device
+                .render_f32_planar(&mut left[rendered..end], &mut right[rendered..end])?;
+            rendered += chunk;
+            self.commit_rendered_frames(chunk);
+        }
+        Ok(rendered)
+    }
+
+    /// Renders stereo audio into an interleaved `f32` buffer (`[L0, R0, L1, R1, ...]`)
+    /// with zero heap allocation, returning the number of stereo frames rendered.
+    ///
+    /// Returns [`Error::InvalidArgument`] if `out.len()` is odd.
     pub fn render_f32_interleaved(&mut self, out: &mut [f32]) -> Result<usize> {
-        let frames = out.len() / 2;
-        let mut scratch = vec![StereoI16::default(); frames];
-        let rendered = self.render_samples(&mut scratch)?;
-        const SCALE: f32 = 1.0 / 32768.0;
-        for i in 0..rendered {
-            out[i * 2] = f32::from(scratch[i].left) * SCALE;
-            out[i * 2 + 1] = f32::from(scratch[i].right) * SCALE;
+        if out.len() % 2 != 0 {
+            return Err(Error::InvalidArgument(
+                "interleaved stereo buffer length must be even",
+            ));
+        }
+        let total_frames = out.len() / 2;
+        let mut rendered = 0usize;
+        let mut left_buf = [0.0f32; 256];
+        let mut right_buf = [0.0f32; 256];
+        while rendered < total_frames && self.phase != PlayPhase::Finished {
+            let n = (total_frames - rendered).min(256);
+            let got = self.render_f32_planar(&mut left_buf[..n], &mut right_buf[..n])?;
+            if got == 0 {
+                break;
+            }
+            for i in 0..got {
+                let dst = (rendered + i) * 2;
+                out[dst] = left_buf[i];
+                out[dst + 1] = right_buf[i];
+            }
+            rendered += got;
         }
         Ok(rendered)
     }
 
     /// Renders the entire song according to [`RenderConfig`] and returns interleaved `i16` PCM.
     pub fn render_all(&mut self) -> Result<RenderResult> {
-        let mut samples = Vec::new();
-        let mut block = [StereoI16::default(); 512];
+        let est_seconds = self.config.max_seconds.min(10.0);
+        let reserve_frames = (est_seconds * f64::from(self.config.sample_rate)) as usize;
+        let mut samples = Vec::with_capacity(reserve_frames.saturating_mul(2));
+        let mut buf = [0i16; 2048];
         while !self.is_finished() {
-            let n = self.render_samples(&mut block)?;
+            let n = self.render_samples(&mut buf)?;
             if n == 0 {
                 break;
             }
-            samples.reserve(n * 2);
-            for s in &block[..n] {
-                samples.push(s.left);
-                samples.push(s.right);
-            }
+            samples.extend_from_slice(&buf[..n * 2]);
         }
         Ok(RenderResult {
             samples,
@@ -705,20 +765,76 @@ impl ZsndPlayer {
         })
     }
 
+    fn advance_until_renderable(&mut self, max_wanted: usize) -> Result<usize> {
+        loop {
+            if self.phase == PlayPhase::Finished || max_wanted == 0 {
+                return Ok(0);
+            }
+            if self.frames_rendered >= self.max_frames {
+                self.phase = PlayPhase::Finished;
+                return Ok(0);
+            }
+            let remaining_max =
+                usize::try_from(self.max_frames - self.frames_rendered).unwrap_or(usize::MAX);
+            if self.phase == PlayPhase::Tail {
+                let remaining_tail =
+                    usize::try_from(self.tail_frames_remaining).unwrap_or(usize::MAX);
+                let chunk = max_wanted.min(remaining_tail).min(remaining_max);
+                if chunk == 0 {
+                    self.phase = PlayPhase::Finished;
+                }
+                return Ok(chunk);
+            }
+
+            while self.sample_accum_num < self.samples_per_tick_den {
+                self.tick_60hz()?;
+                self.sample_accum_num += self.samples_per_tick_num;
+                if self.phase == PlayPhase::Tail || self.phase == PlayPhase::Finished {
+                    break;
+                }
+            }
+            if self.phase == PlayPhase::Tail || self.phase == PlayPhase::Finished {
+                continue;
+            }
+
+            let frames_until_tick =
+                usize::try_from(self.sample_accum_num / self.samples_per_tick_den)
+                    .unwrap_or(usize::MAX)
+                    .max(1);
+            return Ok(max_wanted.min(frames_until_tick).min(remaining_max));
+        }
+    }
+
+    fn commit_rendered_frames(&mut self, chunk: usize) {
+        let chunk_u64 = chunk as u64;
+        self.frames_rendered += chunk_u64;
+        if self.phase == PlayPhase::Tail {
+            self.tail_frames_remaining = self.tail_frames_remaining.saturating_sub(chunk_u64);
+            if self.tail_frames_remaining == 0 {
+                self.phase = PlayPhase::Finished;
+            }
+        } else {
+            self.sample_accum_num = self
+                .sample_accum_num
+                .saturating_sub(chunk_u64 * self.samples_per_tick_den);
+        }
+    }
+
     fn tick_60hz(&mut self) -> Result<()> {
-        // 1. Reclaim finished SPU voices and decrement active note durations.
+        // 1. Reclaim finished SPU voices (released or hardware-stopped one-shots)
+        //    and decrement active note durations.
         let mut koff_mask = 0u32;
         for v in 0..VOICES_PER_CORE {
             if let Some(mut active) = self.voices[v] {
-                if active.released {
-                    let is_off = self
+                let can_check_hw_stop = active.released || self.frames_rendered > active.trigger_frame;
+                let is_off = can_check_hw_stop
+                    && self
                         .device
                         .inspect_voice(0, v)
                         .map_or(true, |st| st.envelope_phase == EnvelopePhase::Stopped);
-                    if is_off {
-                        self.voices[v] = None;
-                    }
-                } else {
+                if is_off {
+                    self.voices[v] = None;
+                } else if !active.released {
                     active.remaining_frames = active.remaining_frames.saturating_sub(1);
                     if active.remaining_frames == 0 {
                         active.released = true;
@@ -735,18 +851,22 @@ impl ZsndPlayer {
         // 2. Step sequence tracks during Playing / Fading phases.
         if matches!(self.phase, PlayPhase::Playing | PlayPhase::Fading) {
             let mut kon_mask = 0u32;
-            let mut loop_wrapped = false;
+            let mut any_wrapped = false;
             let track_count = self.tracks.len();
 
             for ti in 0..track_count {
                 if self.tracks[ti].finished {
                     continue;
                 }
+                let pre_tick_loops = self.tracks[ti].loop_count;
                 let mut budget = DEFAULT_TICKS_PER_FRAME_FP12;
                 let mut guard = 0usize;
                 while !self.tracks[ti].finished && self.tracks[ti].wait_fp12 <= budget {
                     guard += 1;
                     if guard > 4096 {
+                        // Zero-delay infinite jump cycle: halt offending track and discard bogus wraps.
+                        self.tracks[ti].loop_count = pre_tick_loops;
+                        self.tracks[ti].finished = true;
                         break;
                     }
                     budget -= self.tracks[ti].wait_fp12;
@@ -755,16 +875,27 @@ impl ZsndPlayer {
                         self.tracks[ti].finished = true;
                         break;
                     };
-                    self.tracks[ti].event_index += 1;
+                    self.tracks[ti].event_index = ev_idx + 1;
 
-                    let wrapped = self.dispatch_event(ti, ev.duration_ticks, ev.command, &mut kon_mask)?;
+                    let wrapped = self.dispatch_event(
+                        ti,
+                        ev_idx,
+                        ev.delta_ticks,
+                        ev.duration_ticks,
+                        ev.command,
+                        &mut kon_mask,
+                    )?;
                     if wrapped {
-                        loop_wrapped = true;
+                        self.tracks[ti].loop_count = self.tracks[ti].loop_count.saturating_add(1);
+                        any_wrapped = true;
                     }
 
                     if !self.tracks[ti].finished {
-                        if let Some(next_ev) = self.bank.tracks[ti].events.get(self.tracks[ti].event_index) {
-                            self.tracks[ti].wait_fp12 = next_ev.delta_ticks.saturating_mul(1 << 12);
+                        if let Some(next_ev) =
+                            self.bank.tracks[ti].events.get(self.tracks[ti].event_index)
+                        {
+                            self.tracks[ti].wait_fp12 =
+                                next_ev.delta_ticks.saturating_mul(1 << 12);
                         } else {
                             self.tracks[ti].finished = true;
                         }
@@ -789,10 +920,25 @@ impl ZsndPlayer {
                     .write_ps1_register(ps1::KON_HI, ((kon_mask >> 16) & 0xFF) as u16)?;
             }
 
-            if loop_wrapped {
-                self.loops_completed = self.loops_completed.saturating_add(1);
-                if self.phase == PlayPhase::Playing && self.loops_completed >= self.config.target_loops {
-                    self.begin_fade();
+            if any_wrapped {
+                // Use the minimum loop count across all still-active tracks so staggered
+                // multi-track loops count once per musical loop rather than once per track.
+                let min_active = self
+                    .tracks
+                    .iter()
+                    .filter(|t| !t.finished)
+                    .map(|t| t.loop_count)
+                    .min()
+                    .unwrap_or(0);
+                if min_active > self.loops_completed {
+                    self.loops_completed = min_active;
+                    if self.phase == PlayPhase::Playing {
+                        if self.config.target_loops == 0 {
+                            self.begin_tail();
+                        } else if self.loops_completed >= self.config.target_loops {
+                            self.begin_fade();
+                        }
+                    }
                 }
             }
 
@@ -810,14 +956,20 @@ impl ZsndPlayer {
                 self.refresh_all_voices();
                 self.begin_tail();
             } else {
+                let old_int = self.sequence_volume_fp16 >> 16;
                 self.fade_elapsed_60hz = self.fade_elapsed_60hz.saturating_add(1);
                 self.sequence_volume_fp16 =
                     self.sequence_volume_fp16.saturating_sub(self.fade_step_fp16);
-                self.refresh_all_voices();
-                if self.fade_elapsed_60hz >= self.fade_total_60hz || self.sequence_volume_fp16 == 0 {
+                if self.fade_elapsed_60hz >= self.fade_total_60hz || self.sequence_volume_fp16 == 0
+                {
                     self.sequence_volume_fp16 = 0;
+                    if old_int != 0 {
+                        self.refresh_all_voices();
+                    }
                     self.faded_out = true;
                     self.begin_tail();
+                } else if (self.sequence_volume_fp16 >> 16) != old_int {
+                    self.refresh_all_voices();
                 }
             }
         }
@@ -828,6 +980,8 @@ impl ZsndPlayer {
     fn dispatch_event(
         &mut self,
         track_index: usize,
+        ev_idx: usize,
+        delta_ticks: u32,
         duration_ticks: u32,
         command: ZtrkCommand,
         kon_mask: &mut u32,
@@ -874,8 +1028,15 @@ impl ZsndPlayer {
                 Ok(false)
             }
             ZtrkCommand::Jump { target_offset } => {
-                if let Some(target_idx) = self.bank.tracks[track_index].event_index_for_offset(target_offset) {
-                    let wrapped = target_idx <= self.tracks[track_index].event_index;
+                if let Some(target_idx) =
+                    self.bank.tracks[track_index].event_index_for_offset(target_offset)
+                {
+                    if target_idx == ev_idx && delta_ticks == 0 {
+                        // Zero-delay self-jump: halt immediately instead of spinning.
+                        self.tracks[track_index].finished = true;
+                        return Ok(false);
+                    }
+                    let wrapped = target_idx <= ev_idx;
                     self.tracks[track_index].event_index = target_idx;
                     Ok(wrapped)
                 } else {
@@ -933,7 +1094,7 @@ impl ZsndPlayer {
         self.tracks[track_index].last_note = Some(note);
         self.tracks[track_index].last_pitch = pitch;
 
-        let voice = self.allocate_voice();
+        let voice = self.allocate_voice(*kon_mask);
         let (vol_l, vol_r) = if self.is_track_effectively_muted(track_index) {
             (0, 0)
         } else {
@@ -953,10 +1114,10 @@ impl ZsndPlayer {
         self.device.write_ps1_register(base + ps1::V_VOLL, vol_l)?;
         self.device.write_ps1_register(base + ps1::V_VOLR, vol_r)?;
         self.device.write_ps1_register(base + ps1::V_PITCH, pitch)?;
+        // Write V_START_ADDR only so hardware KON and in-stream ADPCM LOOP_START (0x04)
+        // flags set the loop repeat address naturally.
         self.device
             .write_ps1_register(base + ps1::V_START_ADDR, addr_word)?;
-        self.device
-            .write_ps1_register(base + ps1::V_REPEAT_ADDR, addr_word)?;
         self.device
             .write_ps1_register(base + ps1::V_ADSR1, inst.adsr1())?;
         self.device
@@ -979,70 +1140,96 @@ impl ZsndPlayer {
             instrument: inst,
             velocity,
             remaining_frames: dur_frames,
+            trigger_frame: self.frames_rendered,
             released: false,
         });
         *kon_mask |= vbit;
         Ok(())
     }
 
-    fn allocate_voice(&mut self) -> usize {
-        // 1. Prefer a free voice slot starting from the round-robin cursor.
+    fn allocate_voice(&mut self, kon_mask: u32) -> usize {
+        // 1. Prefer a free voice slot not already keyed on this tick.
         for offset in 0..VOICES_PER_CORE {
             let v = (self.voice_cursor + offset) % VOICES_PER_CORE;
-            if self.voices[v].is_none() {
+            if self.voices[v].is_none() && (kon_mask & (1u32 << v)) == 0 {
                 self.voice_cursor = (v + 1) % VOICES_PER_CORE;
                 return v;
             }
         }
-        // 2. Prefer stealing a released voice.
+        // 2. Prefer a voice whose hardware envelope has already stopped (e.g. finished one-shot).
         for offset in 0..VOICES_PER_CORE {
             let v = (self.voice_cursor + offset) % VOICES_PER_CORE;
-            if self.voices[v].is_some_and(|a| a.released) {
+            if (kon_mask & (1u32 << v)) == 0
+                && self.voices[v].is_some_and(|a| self.frames_rendered > a.trigger_frame)
+                && self
+                    .device
+                    .inspect_voice(0, v)
+                    .is_ok_and(|st| st.envelope_phase == EnvelopePhase::Stopped)
+            {
                 self.voice_cursor = (v + 1) % VOICES_PER_CORE;
                 return v;
             }
         }
-        // 3. Round-robin voice steal.
+        // 3. Prefer stealing a released voice not keyed on this tick.
+        for offset in 0..VOICES_PER_CORE {
+            let v = (self.voice_cursor + offset) % VOICES_PER_CORE;
+            if (kon_mask & (1u32 << v)) == 0 && self.voices[v].is_some_and(|a| a.released) {
+                self.voice_cursor = (v + 1) % VOICES_PER_CORE;
+                return v;
+            }
+        }
+        // 4. Steal any voice not keyed on this tick.
+        for offset in 0..VOICES_PER_CORE {
+            let v = (self.voice_cursor + offset) % VOICES_PER_CORE;
+            if (kon_mask & (1u32 << v)) == 0 {
+                self.voice_cursor = (v + 1) % VOICES_PER_CORE;
+                return v;
+            }
+        }
+        // 5. Fallback round-robin (only if all 24 voices were already keyed on this tick).
         let v = self.voice_cursor;
         self.voice_cursor = (v + 1) % VOICES_PER_CORE;
         v
     }
 
-    fn refresh_track_voices(&mut self, track_index: usize) {
-        let muted = self.is_track_effectively_muted(track_index);
+    fn write_voice_volume(&mut self, voice: usize, active: ActiveVoice) {
+        let track_index = active.track_index;
         let Some(tr) = self.tracks.get(track_index) else {
             return;
         };
-        let t_vol = tr.volume;
-        let t_expr = tr.expression;
-        let t_pan = tr.pan;
+        let (vol_l, vol_r) = if self.is_track_effectively_muted(track_index) {
+            (0, 0)
+        } else {
+            compute_stereo_vol(
+                active.velocity,
+                tr.volume,
+                tr.expression,
+                active.instrument.volume,
+                active.instrument.pan,
+                tr.pan,
+                self.sequence_volume_fp16,
+            )
+        };
+        let base = (voice as u32) * ps1::VOICE_STRIDE;
+        let _ = self.device.write_ps1_register(base + ps1::V_VOLL, vol_l);
+        let _ = self.device.write_ps1_register(base + ps1::V_VOLR, vol_r);
+    }
+
+    fn refresh_track_voices(&mut self, track_index: usize) {
         for v in 0..VOICES_PER_CORE {
             if let Some(active) = self.voices[v] {
                 if active.track_index == track_index {
-                    let (vol_l, vol_r) = if muted {
-                        (0, 0)
-                    } else {
-                        compute_stereo_vol(
-                            active.velocity,
-                            t_vol,
-                            t_expr,
-                            active.instrument.volume,
-                            active.instrument.pan,
-                            t_pan,
-                            self.sequence_volume_fp16,
-                        )
-                    };
-                    let base = (v as u32) * ps1::VOICE_STRIDE;
-                    let _ = self.device.write_ps1_register(base + ps1::V_VOLL, vol_l);
-                    let _ = self.device.write_ps1_register(base + ps1::V_VOLR, vol_r);
+                    self.write_voice_volume(v, active);
                 }
             }
         }
     }
 
     fn refresh_all_voices(&mut self) {
-        for ti in 0..self.tracks.len() {
-            self.refresh_track_voices(ti);
+        for v in 0..VOICES_PER_CORE {
+            if let Some(active) = self.voices[v] {
+                self.write_voice_volume(v, active);
+            }
         }
     }
 
@@ -1062,10 +1249,17 @@ impl ZsndPlayer {
             self.begin_tail();
         } else {
             self.phase = PlayPhase::Fading;
+            self.fade_elapsed_60hz = 0;
         }
     }
 
     fn begin_tail(&mut self) {
+        // Key off all 24 hardware voices while leaving MVOLL/MVOLR untouched so
+        // ADSR release and reverb tails decay naturally.
+        let _ = self.write_koff(0x00FF_FFFF);
+        for v in self.voices.iter_mut().flatten() {
+            v.released = true;
+        }
         let tail_frames = (self.config.tail_seconds * f64::from(self.config.sample_rate)) as u64;
         if tail_frames == 0 {
             self.phase = PlayPhase::Finished;

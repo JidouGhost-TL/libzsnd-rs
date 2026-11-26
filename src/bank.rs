@@ -416,6 +416,9 @@ impl<'a> ZsndBankView<'a> {
             let magic_end = ztrk_off
                 .checked_add(4)
                 .ok_or(Error::OutOfRange("ZTRK magic end"))?;
+            if magic_end > dir_sz_usize {
+                return Err(Error::OutOfRange("ZTRK offset exceeds directory_size"));
+            }
             let magic = data
                 .get(ztrk_off..magic_end)
                 .ok_or(Error::OutOfRange("ZTRK offset out of bounds"))?;
@@ -609,12 +612,7 @@ impl<'a> ZsndBankView<'a> {
         let end = if index + 1 < self.track_count() {
             self.track_entry(index + 1)?.ztrk_offset as usize
         } else {
-            let dir_end = self.header.directory_size as usize;
-            if dir_end > start {
-                dir_end
-            } else {
-                self.data.len()
-            }
+            self.header.directory_size as usize
         };
         self.data.get(start..end)
     }
@@ -783,5 +781,97 @@ impl ZsndBank {
             end_addr: cursor as u32,
             waveform_addrs,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_std_empty_bank_and_detect() {
+        let mut buf = [0u8; HEADER_SIZE];
+        buf[0..8].copy_from_slice(&ZSND_MAGIC);
+        buf[8..12].copy_from_slice(&(HEADER_SIZE as u32).to_le_bytes());
+        buf[12..16].copy_from_slice(&(HEADER_SIZE as u32).to_le_bytes());
+        for i in 0..SECTION_COUNT {
+            buf[20 + i * 8..24 + i * 8].copy_from_slice(&(HEADER_SIZE as u32).to_le_bytes());
+        }
+        assert!(detect(&buf));
+        let view = ZsndBankView::parse(&buf).unwrap();
+        assert!(view.is_empty_bank());
+        assert_eq!(view.instrument_count(), 0);
+        assert_eq!(view.sample_count(), 0);
+        assert_eq!(view.waveform_count(), 0);
+        assert_eq!(view.track_count(), 0);
+        assert_eq!(view.keymap_count(), 0);
+        assert!(view.instrument(0).is_none());
+        assert!(view.track_bytes(0).is_none());
+        assert!(view.keymap(0).is_none());
+    }
+
+    #[test]
+    fn no_std_keymap_view_and_ztrk_directory_bound() {
+        // Build a minimal stack bank: 1 track + 1 keymap + 16-byte waveform pool.
+        // Header (72) + Track (16) + KeymapPtr (4) + Keymap (4 + 4) + ZTRK (7) = 107 -> dir_size = 107.
+        // Wave starts at 112 (16 bytes), total = 128.
+        const OFF4: usize = HEADER_SIZE;
+        const OFF6: usize = OFF4 + TRACK_STRIDE; // 88
+        const KM_DATA: usize = OFF6 + 4; // 92 (4 hdr + 2*2 entries = 8 bytes -> 100)
+        const ZTRK_OFF: usize = KM_DATA + 8; // 100 (7 bytes -> 107)
+        const DIR_SIZE: usize = ZTRK_OFF + 7; // 107
+        const WAVE_OFF: usize = 112;
+        const TOTAL: usize = WAVE_OFF + 16;
+
+        let mut buf = [0u8; TOTAL];
+        buf[0..8].copy_from_slice(&ZSND_MAGIC);
+        buf[8..12].copy_from_slice(&(TOTAL as u32).to_le_bytes());
+        buf[12..16].copy_from_slice(&(DIR_SIZE as u32).to_le_bytes());
+        let secs: [(u32, u32); SECTION_COUNT] = [
+            (0, HEADER_SIZE as u32),
+            (0, HEADER_SIZE as u32),
+            (0, HEADER_SIZE as u32),
+            (0, HEADER_SIZE as u32),
+            (1, OFF4 as u32),
+            (0, OFF6 as u32),
+            (1, OFF6 as u32),
+        ];
+        for (i, (c, o)) in secs.iter().enumerate() {
+            buf[16 + i * 8..20 + i * 8].copy_from_slice(&c.to_le_bytes());
+            buf[20 + i * 8..24 + i * 8].copy_from_slice(&o.to_le_bytes());
+        }
+        // Track 0 pointing to ZTRK_OFF
+        buf[OFF4] = 127;
+        buf[OFF4 + 2] = 0xFF;
+        buf[OFF4 + 3] = 0;
+        buf[OFF4 + 8..OFF4 + 12].copy_from_slice(&(ZTRK_OFF as u32).to_le_bytes());
+        // Keymap 0 ptr & data (base_note=60, count=2: [(3, -2), (0xFF, 0)])
+        buf[OFF6..OFF6 + 4].copy_from_slice(&(KM_DATA as u32).to_le_bytes());
+        buf[KM_DATA] = 60;
+        buf[KM_DATA + 1] = 2;
+        buf[KM_DATA + 4] = 3;
+        buf[KM_DATA + 5] = (-2i8) as u8;
+        buf[KM_DATA + 6] = 0xFF;
+        buf[KM_DATA + 7] = 0;
+        // ZTRK chunk inside directory
+        buf[ZTRK_OFF..ZTRK_OFF + 4].copy_from_slice(&ZTRK_MAGIC);
+        buf[ZTRK_OFF + 4..ZTRK_OFF + 7].copy_from_slice(&[0x18, 1, 0]);
+        // Put a decoy "ZTRK" in the waveform pool past directory_size
+        buf[WAVE_OFF..WAVE_OFF + 4].copy_from_slice(&ZTRK_MAGIC);
+
+        let view = ZsndBankView::parse(&buf).unwrap();
+        let km = view.keymap(0).unwrap();
+        assert_eq!(km.lookup(59), None);
+        assert_eq!(km.lookup(60), Some((3, -200)));
+        assert_eq!(km.lookup(61), None);
+        assert_eq!(km.lookup(62), None);
+        assert_eq!(view.track_bytes(0).unwrap().len(), 7);
+
+        // Moving ztrk_offset into the waveform pool must be rejected even if "ZTRK" magic is there.
+        buf[OFF4 + 8..OFF4 + 12].copy_from_slice(&(WAVE_OFF as u32).to_le_bytes());
+        assert_eq!(
+            ZsndBankView::parse(&buf).unwrap_err(),
+            Error::OutOfRange("ZTRK offset exceeds directory_size")
+        );
     }
 }

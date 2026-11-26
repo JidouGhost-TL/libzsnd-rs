@@ -56,7 +56,7 @@ The first byte of each event encodes:
   ADSR programming, linear stereo pan law, and per-instrument hardware reverb send.
 - **10 PlayStation 1 SPU hardware reverb presets** with RAM-overlap guarding.
 - Per-sequence voice-volume fade-out, track mute/solo masks, `TrackSnapshot`,
-  `reset()`, and `render_samples` / `render_f32_planar` / `render_f32_interleaved`.
+  `reset()`, and `render_samples` / `render_frames` / `render_f32_planar` / `render_f32_interleaved`.
 
 ## Quick Example
 
